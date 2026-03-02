@@ -1,0 +1,171 @@
+{-# STDLIB_VERSION 5 #-}
+{-# CONTENT_TYPE DAPP #-}
+{-# SCRIPT_TYPE ACCOUNT #-}
+
+let decimals = 8
+let decimalMult = 100000000
+let basePrice = 1000
+let slope = 1
+let feeBps = 100
+let bpsDenom = 10000
+let graduationMc = 10000000000000
+let maxBuyPerTx = 5000000000000
+let cooldownBlocks = 2
+let version = "1.1.0"
+let admin = this
+
+func getFactoryAddr() = Address(this.getStringValue("factoryAddress").fromBase58String())
+
+func keyReserve(tokenId: String) = "reserve_" + tokenId
+func keyCirculating(tokenId: String) = "circ_" + tokenId
+func keyTotalSup(tokenId: String) = "totSup_" + tokenId
+func keyCreator(tokenId: String) = "creator_" + tokenId
+func keyLaunchTs(tokenId: String) = "launchTs_" + tokenId
+func keyStatus(tokenId: String) = "status_" + tokenId
+func keyTotalFees(tokenId: String) = "fees_" + tokenId
+func keyTradeCount(tokenId: String) = "trades_" + tokenId
+func keyLastTradeBlock(user: String, tokenId: String) = "ltb_" + user + "_" + tokenId
+
+func getReserve(tokenId: String) = getInteger(this, keyReserve(tokenId)).valueOrElse(0)
+func getCirculating(tokenId: String) = getInteger(this, keyCirculating(tokenId)).valueOrElse(0)
+
+func priceAtSupply(supply: Int) = basePrice + slope * (supply / decimalMult)
+
+func costToBuy(currentSupply: Int, amount: Int) = {
+  let bp = basePrice * amount / decimalMult
+  let sp = slope * amount / decimalMult * (2 * currentSupply / decimalMult + amount / decimalMult) / 2
+  bp + sp
+}
+
+func proceedsFromSell(currentSupply: Int, amount: Int) = {
+  let newSupply = currentSupply - amount
+  costToBuy(newSupply, amount)
+}
+
+@Callable(i)
+func setFactoryAddress(addr: String) = {
+  if (i.caller != admin) then throw("Only admin")
+  else ([StringEntry("factoryAddress", addr)], unit)
+}
+
+@Callable(i)
+func registerToken(tokenId: String, creator: String, totalSupply: Int) = {
+  let factoryAddr = getFactoryAddr()
+  if (i.caller != factoryAddr && i.caller != admin) then throw("Only factory or admin")
+  else if (isDefined(getString(this, keyStatus(tokenId)))) then throw("Already registered")
+  else {
+    ([
+      IntegerEntry(keyTotalSup(tokenId), totalSupply),
+      IntegerEntry(keyReserve(tokenId), 0),
+      IntegerEntry(keyCirculating(tokenId), 0),
+      StringEntry(keyCreator(tokenId), creator),
+      IntegerEntry(keyLaunchTs(tokenId), lastBlock.timestamp),
+      StringEntry(keyStatus(tokenId), "active"),
+      IntegerEntry(keyTotalFees(tokenId), 0),
+      IntegerEntry(keyTradeCount(tokenId), 0)
+    ], unit)
+  }
+}
+
+@Callable(i)
+func buyTokens(tokenId: String, minTokensOut: Int) = {
+  let status = getString(this, keyStatus(tokenId)).valueOrErrorMessage("Token not found")
+  if (status != "active") then throw("Not active")
+  else {
+    let pmt = i.payments[0]
+    if (isDefined(pmt.assetId)) then throw("Must pay DCC")
+    else if (pmt.amount > maxBuyPerTx) then throw("Exceeds max buy")
+    else {
+      let buyer = toBase58String(i.caller.bytes)
+      let lastTB = getInteger(this, keyLastTradeBlock(buyer, tokenId)).valueOrElse(0)
+      if (height - lastTB < cooldownBlocks) then throw("Cooldown")
+      else {
+        let dccIn = pmt.amount
+        let fee = dccIn * feeBps / bpsDenom
+        let netDcc = dccIn - fee
+        let curSupply = getCirculating(tokenId)
+        let totalSup = getInteger(this, keyTotalSup(tokenId)).value()
+        let curPrice = basePrice + slope * (curSupply / decimalMult)
+        let tokensOut = if (curPrice > 0) then {
+          let raw = netDcc * decimalMult / curPrice
+          if (raw > (totalSup - curSupply)) then (totalSup - curSupply) else raw
+        } else {
+          let raw = netDcc * decimalMult / basePrice
+          if (raw > (totalSup - curSupply)) then (totalSup - curSupply) else raw
+        }
+        if (tokensOut <= 0) then throw("Amount too small")
+        else if (tokensOut < minTokensOut) then throw("Slippage")
+        else {
+          let actualCost = costToBuy(curSupply, tokensOut)
+          let refund = netDcc - actualCost
+          let newCirc = curSupply + tokensOut
+          let newReserve = getReserve(tokenId) + actualCost
+          let prevFees = getInteger(this, keyTotalFees(tokenId)).valueOrElse(0)
+          let prevTrades = getInteger(this, keyTradeCount(tokenId)).valueOrElse(0)
+          let marketCap = priceAtSupply(newCirc) * (totalSup / decimalMult)
+          let graduated = marketCap >= graduationMc
+          let baseTx = [
+            IntegerEntry(keyCirculating(tokenId), newCirc),
+            IntegerEntry(keyReserve(tokenId), newReserve),
+            IntegerEntry(keyTotalFees(tokenId), prevFees + fee),
+            IntegerEntry(keyTradeCount(tokenId), prevTrades + 1),
+            IntegerEntry(keyLastTradeBlock(buyer, tokenId), height),
+            ScriptTransfer(i.caller, tokensOut, fromBase58String(tokenId))
+          ]
+          let refundTx = if (refund > 0) then [ScriptTransfer(i.caller, refund, unit)] else nil
+          let gradTx = if (graduated) then [StringEntry(keyStatus(tokenId), "graduated")] else nil
+          (baseTx ++ refundTx ++ gradTx, tokensOut)
+        }
+      }
+    }
+  }
+}
+
+@Callable(i)
+func sellTokens(tokenId: String, minDccOut: Int) = {
+  let status = getString(this, keyStatus(tokenId)).valueOrErrorMessage("Token not found")
+  if (status != "active") then throw("Not active")
+  else {
+    let pmt = i.payments[0]
+    if (toBase58String(pmt.assetId.value()) != tokenId) then throw("Wrong token")
+    else {
+      let seller = toBase58String(i.caller.bytes)
+      let lastTB = getInteger(this, keyLastTradeBlock(seller, tokenId)).valueOrElse(0)
+      if (height - lastTB < cooldownBlocks) then throw("Cooldown")
+      else {
+        let tokensIn = pmt.amount
+        let curSupply = getCirculating(tokenId)
+        if (tokensIn > curSupply) then throw("Exceeds circulating")
+        else {
+          let grossDcc = proceedsFromSell(curSupply, tokensIn)
+          let fee = grossDcc * feeBps / bpsDenom
+          let netDcc = grossDcc - fee
+          if (netDcc < minDccOut) then throw("Slippage")
+          else {
+            let newCirc = curSupply - tokensIn
+            let newReserve = getReserve(tokenId) - grossDcc
+            let prevFees = getInteger(this, keyTotalFees(tokenId)).valueOrElse(0)
+            let prevTrades = getInteger(this, keyTradeCount(tokenId)).valueOrElse(0)
+            ([
+              IntegerEntry(keyCirculating(tokenId), newCirc),
+              IntegerEntry(keyReserve(tokenId), if (newReserve < 0) then 0 else newReserve),
+              IntegerEntry(keyTotalFees(tokenId), prevFees + fee),
+              IntegerEntry(keyTradeCount(tokenId), prevTrades + 1),
+              IntegerEntry(keyLastTradeBlock(seller, tokenId), height),
+              ScriptTransfer(i.caller, netDcc, unit)
+            ], netDcc)
+          }
+        }
+      }
+    }
+  }
+}
+
+@Callable(i)
+func withdrawFees(amount: Int) = {
+  if (i.caller != admin) then throw("Only admin")
+  else ([ScriptTransfer(admin, amount, unit)], unit)
+}
+
+@Verifier(tx)
+func verify() = sigVerify(tx.bodyBytes, tx.proofs[0], tx.senderPublicKey)

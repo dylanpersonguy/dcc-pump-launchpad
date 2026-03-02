@@ -1,0 +1,88 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Token {
+  id              String   @id @default(uuid())
+  tokenId         String   @unique                  // on-chain asset ID
+  name            String
+  symbol          String
+  description     String   @default("")
+  imageUrl        String   @default("")
+  totalSupply     BigInt
+  decimals        Int      @default(8)
+  creatorAddress  String
+  launchTxId      String?
+  status          TokenStatus @default(ACTIVE)
+  launchTimestamp DateTime @default(now())
+  graduatedAt     DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  trades          Trade[]
+  metrics         TokenMetrics?
+  comments        Comment[]
+
+  @@index([status])
+  @@index([creatorAddress])
+  @@index([launchTimestamp])
+}
+
+model Trade {
+  id          String    @id @default(uuid())
+  tokenId     String
+  token       Token     @relation(fields: [tokenId], references: [tokenId])
+  trader      String
+  type        TradeType
+  dccAmount   BigInt
+  tokenAmount BigInt
+  price       Float
+  txId        String    @unique
+  blockHeight Int
+  timestamp   DateTime  @default(now())
+
+  @@index([tokenId, timestamp])
+  @@index([trader])
+}
+
+model TokenMetrics {
+  id               String @id @default(uuid())
+  tokenId          String @unique
+  token            Token  @relation(fields: [tokenId], references: [tokenId])
+  currentPrice     Float  @default(0)
+  marketCap        Float  @default(0)
+  reserveBalance   Float  @default(0)
+  circulatingSupply BigInt @default(0)
+  holderCount      Int    @default(0)
+  tradeCount       Int    @default(0)
+  volume24h        Float  @default(0)
+  priceChange24h   Float  @default(0)
+  lastUpdated      DateTime @default(now())
+}
+
+model Comment {
+  id        String   @id @default(uuid())
+  tokenId   String
+  token     Token    @relation(fields: [tokenId], references: [tokenId])
+  author    String
+  content   String
+  createdAt DateTime @default(now())
+
+  @@index([tokenId, createdAt])
+}
+
+enum TokenStatus {
+  ACTIVE
+  GRADUATED
+  PAUSED
+}
+
+enum TradeType {
+  BUY
+  SELL
+}

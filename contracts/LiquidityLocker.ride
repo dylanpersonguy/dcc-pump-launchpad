@@ -1,0 +1,80 @@
+{-# STDLIB_VERSION 5 #-}
+{-# CONTENT_TYPE DAPP #-}
+{-# SCRIPT_TYPE ACCOUNT #-}
+
+let minLockDuration = 43200
+let version = "1.0.0"
+let admin = this
+
+func keyLockAmount(tokenId: String) = "lockAmt_" + tokenId
+func keyLockAsset(tokenId: String) = "lockAsset_" + tokenId
+func keyLockExpiry(tokenId: String) = "lockExp_" + tokenId
+func keyLockOwner(tokenId: String) = "lockOwner_" + tokenId
+func keyLockStatus(tokenId: String) = "lockStatus_" + tokenId
+
+@Callable(i)
+func lockLiquidity(tokenId: String, durationBlocks: Int, owner: String) = {
+  if (durationBlocks < minLockDuration) then throw("Lock too short")
+  else if (isDefined(getString(this, keyLockStatus(tokenId)))) then throw("Already locked")
+  else {
+    let pmt = i.payments[0]
+    let lpAssetId = toBase58String(pmt.assetId.value())
+    let amount = pmt.amount
+    let expiry = height + durationBlocks
+    ([
+      IntegerEntry(keyLockAmount(tokenId), amount),
+      StringEntry(keyLockAsset(tokenId), lpAssetId),
+      IntegerEntry(keyLockExpiry(tokenId), expiry),
+      StringEntry(keyLockOwner(tokenId), owner),
+      StringEntry(keyLockStatus(tokenId), "locked")
+    ], unit)
+  }
+}
+
+@Callable(i)
+func claimLiquidity(tokenId: String) = {
+  let status = getString(this, keyLockStatus(tokenId)).valueOrErrorMessage("No lock")
+  if (status != "locked") then throw("Not locked")
+  else {
+    let owner = getString(this, keyLockOwner(tokenId)).value()
+    if (toBase58String(i.caller.bytes) != owner) then throw("Only owner")
+    else {
+      let expiry = getInteger(this, keyLockExpiry(tokenId)).value()
+      if (height < expiry) then throw("Not expired")
+      else {
+        let amount = getInteger(this, keyLockAmount(tokenId)).value()
+        let lpAssetId = getString(this, keyLockAsset(tokenId)).value()
+        ([
+          ScriptTransfer(i.caller, amount, fromBase58String(lpAssetId)),
+          StringEntry(keyLockStatus(tokenId), "claimed"),
+          IntegerEntry(keyLockAmount(tokenId), 0)
+        ], unit)
+      }
+    }
+  }
+}
+
+@Callable(i)
+func extendLock(tokenId: String, additionalBlocks: Int) = {
+  let owner = getString(this, keyLockOwner(tokenId)).valueOrErrorMessage("No lock")
+  if (toBase58String(i.caller.bytes) != owner) then throw("Only owner")
+  else {
+    let curExpiry = getInteger(this, keyLockExpiry(tokenId)).value()
+    ([IntegerEntry(keyLockExpiry(tokenId), curExpiry + additionalBlocks)], unit)
+  }
+}
+
+@Callable(i)
+func getLockInfo(tokenId: String) = {
+  let status = getString(this, keyLockStatus(tokenId)).valueOrElse("none")
+  let amount = getInteger(this, keyLockAmount(tokenId)).valueOrElse(0)
+  let expiry = getInteger(this, keyLockExpiry(tokenId)).valueOrElse(0)
+  ([
+    StringEntry("lastQueryStatus", status),
+    IntegerEntry("lastQueryAmount", amount),
+    IntegerEntry("lastQueryExpiry", expiry)
+  ], unit)
+}
+
+@Verifier(tx)
+func verify() = sigVerify(tx.bodyBytes, tx.proofs[0], tx.senderPublicKey)

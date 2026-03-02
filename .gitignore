@@ -1,0 +1,28 @@
+node_modules/
+dist/
+.next/
+.env
+.env.local
+*.log
+uploads/
+.DS_Store
+
+# DCC node artifacts
+node/data/
+node/*.jar
+
+# Cloned reference repos
+repos/
+
+# Scripts build artifacts
+scripts/node_modules/
+
+# Docker volumes
+docker-data/
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+Thumbs.db

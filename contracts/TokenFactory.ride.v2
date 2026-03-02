@@ -1,0 +1,104 @@
+# TokenFactory.ride
+# Deploys new token assets on DecentralChain, registers metadata,
+# and transfers the full supply into the BondingCurve contract.
+
+{-# STDLIB_VERSION 5 #-}
+{-# CONTENT_TYPE DAPP #-}
+{-# SCRIPT_TYPE ACCOUNT #-}
+
+# Constants
+let decimals       = 8
+let maxSupply      = 100000000000000000  # 1 billion at 8 decimals
+let minSupply      = 100000000000        # 1,000 tokens minimum
+let launchFee      = 100000000           # 1 DCC (8 decimals) spam prevention
+let version        = "1.0.0"
+
+# Admin / config
+let admin           = this
+
+func getBondingCurveAddr() = Address(this.getStringValue("bondingCurveAddress").fromBase58String())
+
+# Helper: next token index
+func nextTokenIndex() = {
+  match getInteger(this, "totalTokensLaunched") {
+    case v: Int => v + 1
+    case _ => 1
+  }
+}
+
+# Set bonding curve address (admin only, once)
+@Callable(i)
+func setBondingCurveAddress(addr: String) = {
+  if (i.caller != admin) then throw("Only admin")
+  else if (isDefined(getString(this, "bondingCurveAddress"))) then throw("Already set")
+  else ([
+    StringEntry("bondingCurveAddress", addr)
+  ], unit)
+}
+
+# Launch a new token
+@Callable(i)
+func launchToken(
+  name: String,
+  symbol: String,
+  description: String,
+  imageUrl: String,
+  totalSupply: Int
+) = {
+  let creator = i.caller
+
+  if (size(name) < 1 || size(name) > 16)
+    then throw("Name must be 1-16 chars")
+  else if (size(symbol) < 2 || size(symbol) > 6)
+    then throw("Symbol must be 2-6 chars")
+  else if (size(description) > 1000)
+    then throw("Description max 1000 chars")
+  else if (totalSupply < minSupply || totalSupply > maxSupply)
+    then throw("Supply out of range")
+  else {
+    let pmt = i.payments[0]
+    if (isDefined(pmt.assetId)) then throw("Fee must be in DCC")
+    else if (pmt.amount < launchFee) then throw("Insufficient launch fee")
+    else {
+      let idx        = nextTokenIndex()
+      let timestamp  = lastBlock.timestamp
+      let bondingCurveAddr = getBondingCurveAddr()
+
+      let issue = Issue(name, description, totalSupply, decimals, false)
+      let tokenId = calculateAssetId(issue)
+      let tokenIdStr = toBase58String(tokenId)
+
+      ([
+        issue,
+        ScriptTransfer(bondingCurveAddr, totalSupply, tokenId),
+        IntegerEntry("totalTokensLaunched", idx),
+        StringEntry("token_" + tokenIdStr + "_name", name),
+        StringEntry("token_" + tokenIdStr + "_symbol", symbol),
+        StringEntry("token_" + tokenIdStr + "_description", description),
+        StringEntry("token_" + tokenIdStr + "_imageUrl", imageUrl),
+        IntegerEntry("token_" + tokenIdStr + "_totalSupply", totalSupply),
+        StringEntry("token_" + tokenIdStr + "_creator", toBase58String(creator.bytes)),
+        IntegerEntry("token_" + tokenIdStr + "_launchTimestamp", timestamp),
+        StringEntry("token_" + tokenIdStr + "_status", "active"),
+        IntegerEntry("token_" + tokenIdStr + "_index", idx),
+        StringEntry("tokenByIndex_" + toString(idx), tokenIdStr),
+        StringEntry("creator_" + toBase58String(creator.bytes) + "_token_" + toString(idx), tokenIdStr)
+      ], tokenIdStr)
+    }
+  }
+}
+
+# Update token image (creator only)
+@Callable(i)
+func updateTokenImage(tokenId: String, newImageUrl: String) = {
+  let creator = getString(this, "token_" + tokenId + "_creator")
+  if (!isDefined(creator)) then throw("Token not found")
+  else if (toBase58String(i.caller.bytes) != creator.value())
+    then throw("Only creator can update image")
+  else ([
+    StringEntry("token_" + tokenId + "_imageUrl", newImageUrl)
+  ], unit)
+}
+
+@Verifier(tx)
+func verify() = sigVerify(tx.bodyBytes, tx.proofs[0], tx.senderPublicKey)
